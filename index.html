@@ -71,6 +71,12 @@
         <div class="stats-grid" id="stats-grid"></div>
       </div>
 
+      <!-- 学习进度 -->
+      <div class="card progress-card">
+        <h2>📊 学习进度</h2>
+        <div id="progress-body"></div>
+      </div>
+
       <!-- 云端同步 -->
       <div class="card sync-card">
         <h2>☁️ 云端同步</h2>
@@ -114,6 +120,7 @@
       <div class="mode-banner learn-bg">
         <h2>🎓 学习模式</h2>
         <p>点击卡片翻面，点小喇叭听真人发音，点 🐢 慢速跟读～</p>
+        <p class="learn-hint">看完点「✅ 记住了 / ❌ 没记住」，帮小乐园安排复习计划 🔁</p>
         <label class="auto-speak-row">
           <input type="checkbox" id="learn-autospeak" checked />
           🔊 切词自动发音
@@ -127,6 +134,8 @@
         <button class="btn btn-round" id="learn-flip">🔄 翻一翻</button>
         <button class="btn btn-round" id="learn-speak">🔊 真人发音</button>
         <button class="btn btn-round" id="learn-slow">🐢 慢速</button>
+        <button class="btn btn-round good" id="learn-known">✅ 记住了</button>
+        <button class="btn btn-round bad" id="learn-unknown">❌ 没记住</button>
         <button class="btn btn-round" id="learn-next">下一个 ➡️</button>
       </div>
       <div class="progress-line"><div class="progress-bar" id="learn-progress"></div></div>
@@ -218,10 +227,14 @@
             <option value="weak">仅未掌握</option>
           </select>
         </div>
+        <div class="setting-row exam-autospeak-row">
+          <label for="exam-autospeak">🔊 自动发音</label>
+          <input type="checkbox" id="exam-autospeak" checked />
+        </div>
         <button class="btn btn-primary" id="exam-start">🚀 开始考试</button>
       </div>
       <div class="exam-area" id="exam-area" hidden></div>
-      <div class="exam-result card" id="exam-result" hidden></div>
+      <div class="exam-result card" id="exam-result" role="status" aria-live="polite" hidden></div>
       <div class="exam-tomistakes" id="exam-tomistakes" hidden></div>
     </section>
 
@@ -282,7 +295,7 @@
     <p>🌟 单词小乐园 · 数据保存在你的浏览器，开启同步后通过 Cloudflare 在多设备共享</p>
   </footer>
 
-  <div class="toast" id="toast" hidden></div>
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
   <script src="app.js"></script>
 </body>
