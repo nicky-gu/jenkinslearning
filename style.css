@@ -624,6 +624,42 @@ input[type="text"]:focus, select:focus {
 .toast.ok { background: rgba(55, 178, 77, .96); }
 .toast.err { background: rgba(240, 62, 62, .96); }
 
+/* ============ 学习提示 ============ */
+.learn-hint { font-size: .82rem !important; opacity: .92; margin-top: 8px; }
+
+/* ============ 考试自动发音行 ============ */
+.exam-autospeak-row { align-items: center; }
+.exam-autospeak-row input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--c-green); }
+
+/* ============ 考试选项焦点 / 触摸 ============ */
+/* 用 focus-visible 而非 focus，避免点击后焦点环被误认成「高亮」 */
+.exam-option:focus { outline: none; }
+.exam-option:focus-visible { outline: 2px solid var(--c-accent); outline-offset: 2px; }
+/* 触摸设备点击后 :hover 会残留，显式取消 */
+@media (hover: none) {
+  .exam-option:hover:not(:disabled) { border-color: #f0e6db; background: #fffdfb; }
+}
+
+/* ============ 学习进度 ============ */
+.prog-sec { margin-bottom: 18px; }
+.prog-sec:last-child { margin-bottom: 0; }
+.prog-sec-title { font-weight: 800; color: var(--c-text); margin-bottom: 10px; font-size: .98rem; }
+.prog-empty { color: var(--c-text-soft); font-size: .9rem; }
+.prog-bars { display: flex; flex-direction: column; gap: 8px; }
+.prog-bar-row { display: flex; align-items: center; gap: 10px; }
+.prog-cat { min-width: 64px; font-size: .85rem; color: var(--c-text-soft); font-weight: 600; }
+.prog-track { flex: 1; height: 14px; background: #ffe8dc; border-radius: 999px; overflow: hidden; }
+.prog-fill { display: block; height: 100%; background: linear-gradient(90deg, var(--c-green), var(--c-accent)); border-radius: 999px; transition: width .4s ease; }
+.prog-num { min-width: 48px; text-align: right; font-size: .82rem; color: var(--c-text-soft); }
+.prog-dots { display: flex; gap: 8px; }
+.prog-dot { width: 26px; height: 26px; border-radius: 50%; background: #eee; border: 2px solid #e5ddd2; }
+.prog-dot.on { background: linear-gradient(135deg, #ffd43b, #ff922b); border-color: #ff922b; box-shadow: var(--shadow-sm); }
+.prog-exams { display: flex; flex-direction: column; gap: 6px; }
+.prog-exam-row { display: flex; gap: 12px; font-size: .9rem; padding: 6px 10px; background: var(--c-surface-soft); border-radius: var(--radius-sm); }
+.prog-exam-row span:first-child { min-width: 52px; color: var(--c-text-soft); }
+.prog-exam-row span:nth-child(2) { font-weight: 700; }
+.prog-exam-pct { margin-left: auto; color: var(--c-green-dark); font-weight: 700; }
+
 /* ============ Footer ============ */
 .app-footer {
   text-align: center;

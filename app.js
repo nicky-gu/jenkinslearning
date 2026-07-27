@@ -24,7 +24,8 @@
     words: [],
     mistakes: [],
     stats: { stars: 0, streak: 0, lastActive: "", achievements: [] },
-    settings: { accent: "us", autoSpeakLearn: true },
+    settings: { accent: "us", autoSpeakLearn: true, examAutoSpeak: true },
+    examHistory: [],
   });
 
   let state = defaultState();
@@ -60,6 +61,89 @@
 
   function syncHeaders(pass) {
     return { "Content-Type": "application/json", Authorization: "Bearer " + pass };
+  }
+
+  // ---- 浏览器端加密（PBKDF2 派生密钥 + AES-GCM）----
+  // 口令即密钥，云端只存密文；老旧浏览器无 crypto.subtle 时降级为明文。
+  const SUBTLE = (typeof crypto !== "undefined" && crypto.subtle) ? crypto.subtle : null;
+  function bufToB64(buf) {
+    const bytes = new Uint8Array(buf);
+    let s = "";
+    for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+    return btoa(s);
+  }
+  function b64ToBuf(b64) {
+    const s = atob(b64);
+    const bytes = new Uint8Array(s.length);
+    for (let i = 0; i < s.length; i++) bytes[i] = s.charCodeAt(i);
+    return bytes.buffer;
+  }
+  async function deriveKey(pass, saltBuf) {
+    const base = await SUBTLE.importKey("raw", new TextEncoder().encode(pass), "PBKDF2", false, ["deriveKey"]);
+    return SUBTLE.deriveKey(
+      { name: "PBKDF2", salt: saltBuf, iterations: 100000, hash: "SHA-256" },
+      base,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt", "decrypt"]
+    );
+  }
+  async function encryptState(pass, obj) {
+    if (!SUBTLE) return obj; // 降级明文
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const key = await deriveKey(pass, salt);
+    const ct = await SUBTLE.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(JSON.stringify(obj)));
+    return { v: 1, salt: bufToB64(salt), iv: bufToB64(iv), ct: bufToB64(ct) };
+  }
+  async function decryptState(pass, blob) {
+    if (!blob || !blob.ct || !SUBTLE) return blob; // 明文兼容（旧数据）
+    try {
+      const key = await deriveKey(pass, new Uint8Array(b64ToBuf(blob.salt)));
+      const plain = await SUBTLE.decrypt(
+        { name: "AES-GCM", iv: new Uint8Array(b64ToBuf(blob.iv)) },
+        key,
+        b64ToBuf(blob.ct)
+      );
+      return JSON.parse(new TextDecoder().decode(plain));
+    } catch (e) {
+      return null; // 多半是口令不一致
+    }
+  }
+
+  // ---- 按 id 合并两分状态：以 base 为底，incoming 补缺/取较大计数，避免整块覆盖丢数据 ----
+  function mergeStates(base, incoming) {
+    const out = JSON.parse(JSON.stringify(base || defaultState()));
+    out.words = out.words || [];
+    out.mistakes = out.mistakes || [];
+    out.examHistory = out.examHistory || [];
+    out.stats = out.stats || {};
+    out.settings = out.settings || {};
+    const wmap = new Map(out.words.map((w) => [w.id, w]));
+    (incoming.words || []).forEach((rw) => {
+      const ex = wmap.get(rw.id);
+      if (!ex) { out.words.push(rw); return; }
+      ex.reps = Math.max(ex.reps || 0, rw.reps || 0);
+      ex.wrong = Math.max(ex.wrong || 0, rw.wrong || 0);
+      ex.ease = Math.max(ex.ease || 0, rw.ease || 0);
+      ex.due = Math.max(ex.due || 0, rw.due || 0);
+      ex.last = Math.max(ex.last || 0, rw.last || 0);
+      if (rw.zh) ex.zh = rw.zh;
+      if (rw.cat) ex.cat = rw.cat;
+    });
+    const mmap = new Map(out.mistakes.map((m) => [m.id, m]));
+    (incoming.mistakes || []).forEach((rm) => {
+      const ex = mmap.get(rm.id);
+      if (!ex) out.mistakes.push(rm);
+      else ex.resolved = ex.resolved || rm.resolved;
+    });
+    out.stats.stars = Math.max(out.stats.stars || 0, (incoming.stats && incoming.stats.stars) || 0);
+    out.stats.streak = Math.max(out.stats.streak || 0, (incoming.stats && incoming.stats.streak) || 0);
+    out.stats.lastActive = out.stats.lastActive || (incoming.stats && incoming.stats.lastActive) || "";
+    out.stats.achievements = Array.from(
+      new Set([...(out.stats.achievements || []), ...((incoming.stats && incoming.stats.achievements) || [])])
+    );
+    return out;
   }
 
   // 拉取：返回 { status, data, updated_at, error }
@@ -109,40 +193,49 @@
     }
   }
 
-  // 把云端 data 写回本地（复用 load 的归一化逻辑）
-  function applyRemote(data, updated_at) {
-    if (!data || typeof data !== "object") return;
+  // 把云端 data（密文）解密写回本地；本机已有数据时按 id 合并
+  async function applyRemote(blob, updated_at, pass) {
+    if (!blob) return;
+    const data = await decryptState(pass, blob);
+    if (!data) { updateSyncUI("err", "解密失败，可能同步口令不一致"); return; }
     applyingRemote = true;
     try {
-      state = Object.assign(defaultState(), data);
-      state.stats = Object.assign(defaultState().stats, data.stats || {});
-      state.settings = Object.assign(defaultState().settings, data.settings || {});
+      if (hasLocalData()) {
+        state = mergeStates(state, data);
+      } else {
+        state = Object.assign(defaultState(), data);
+        state.stats = Object.assign(defaultState().stats, data.stats || {});
+        state.settings = Object.assign(defaultState().settings, data.settings || {});
+      }
       if (!Array.isArray(state.words)) state.words = [];
       if (!Array.isArray(state.mistakes)) state.mistakes = [];
+      if (!Array.isArray(state.examHistory)) state.examHistory = [];
       save();
       setSyncAt(updated_at || 0);
       renderAll();
       if (currentView === "mistakes") renderMistakes();
+      // 合并后回写云端，保证多端最终一致
+      if (getSyncOn() && getSyncPass()) schedulePush();
     } finally {
       applyingRemote = false;
     }
   }
 
-  // 推送（带防抖，由 save() 触发）
+  // 推送（带防抖，由 save() 触发）；数据先加密再上传
   async function pushSync() {
     const pass = getSyncPass();
     if (!pass || !getSyncOn() || syncing) return;
     syncing = true;
     const at = Date.now();
     try {
-      const res = await apiPut(pass, state, at);
+      const res = await apiPut(pass, await encryptState(pass, state), at);
       if (res.status === 200) {
         setSyncAt(res.updated_at || at);
         dirty = false;
         updateSyncUI("ok");
       } else if (res.status === 409) {
-        if (res.data) applyRemote(res.data, res.updated_at); // 云端更新，以云端为准
-        toast("已用云端最新数据更新本机 ☁️", "ok");
+        if (res.data) await applyRemote(res.data, res.updated_at, pass); // 云端更新，合并后回写
+        toast("已与云端合并最新数据 ☁️", "ok");
       } else {
         updateSyncUI("err", res.error || ("HTTP " + res.status));
       }
@@ -169,9 +262,9 @@
       if (res.status === 404) {
         if (hasLocalData()) {
           const at = Date.now();
-          const r = await apiPut(pass, state, at);
+          const r = await apiPut(pass, await encryptState(pass, state), at);
           if (r.status === 200) { setSyncAt(at); dirty = false; updateSyncUI("ok"); }
-          else if (r.status === 409 && r.data) applyRemote(r.data, r.updated_at);
+          else if (r.status === 409 && r.data) await applyRemote(r.data, r.updated_at, pass);
         }
         return;
       }
@@ -187,22 +280,22 @@
         );
         if (useLocal) {
           const at = Date.now();
-          const r = await apiPut(pass, state, at);
+          const r = await apiPut(pass, await encryptState(pass, state), at);
           if (r.status === 200) { setSyncAt(at); updateSyncUI("ok"); }
-          else if (r.status === 409 && r.data) applyRemote(r.data, r.updated_at);
+          else if (r.status === 409 && r.data) await applyRemote(r.data, r.updated_at, pass);
         } else {
-          applyRemote(res.data, remoteAt);
+          await applyRemote(res.data, remoteAt, pass);
           toast("已用云端数据覆盖本机 ☁️", "ok");
         }
       } else if (remoteAt > localAt) {
-        applyRemote(res.data, remoteAt);
+        await applyRemote(res.data, remoteAt, pass);
         toast("已从云端同步最新数据 ☁️", "ok");
       } else if (remoteAt < localAt || dirty) {
         // 本机更新或本机有未上传改动 → 上传本机
         const at = Date.now();
-        const r = await apiPut(pass, state, at);
+        const r = await apiPut(pass, await encryptState(pass, state), at);
         if (r.status === 200) { setSyncAt(at); dirty = false; updateSyncUI("ok"); }
-        else if (r.status === 409 && r.data) applyRemote(r.data, r.updated_at);
+        else if (r.status === 409 && r.data) await applyRemote(r.data, r.updated_at, pass);
       } else {
         updateSyncUI("ok");
       }
@@ -282,6 +375,7 @@
         state.settings = Object.assign(defaultState().settings, parsed.settings || {});
         if (!Array.isArray(state.words)) state.words = [];
         if (!Array.isArray(state.mistakes)) state.mistakes = [];
+        if (!Array.isArray(state.examHistory)) state.examHistory = [];
       }
     } catch (e) {
       toast("读取存档失败，已重置为空单词本", "err");
@@ -305,7 +399,19 @@
   const $$ = (sel) => Array.from(document.querySelectorAll(sel));
   const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
   const todayStr = () => new Date().toISOString().slice(0, 10);
+  // 本地日期（避免跨时区用 UTC 导致打卡/导出差一天）
+  function todayLocal() {
+    const d = new Date();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return d.getFullYear() + "-" + m + "-" + day;
+  }
   const clamp = (n, a, b) => Math.max(a, Math.min(b, n));
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, (c) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])
+    );
+  }
   function shuffle(arr) {
     const a = arr.slice();
     for (let i = a.length - 1; i > 0; i--) {
@@ -480,7 +586,7 @@
 
   /* ---------------- 打卡 / 星星 / 成就 ---------------- */
   function checkin() {
-    const t = todayStr();
+    const t = todayLocal();
     const last = state.stats.lastActive;
     if (last === t) return;
     if (last) {
@@ -497,6 +603,7 @@
     state.stats.stars += n;
     save();
     renderHUD();
+    renderStats();
   }
 
   const ACHIEVEMENTS = [
@@ -573,6 +680,94 @@
       achWrap.appendChild(span);
     });
     grid.appendChild(achWrap);
+  }
+
+  /* ---------------- 学习进度可视化 ---------------- */
+  function renderProgress() {
+    const body = $("#progress-body");
+    if (!body) return;
+    body.innerHTML = "";
+
+    // 1) 分类掌握度
+    const cats = {};
+    state.words.forEach((w) => {
+      const c = w.cat || "未分类";
+      if (!cats[c]) cats[c] = { total: 0, mastered: 0 };
+      cats[c].total++;
+      if (isMastered(w)) cats[c].mastered++;
+    });
+    const sec1 = document.createElement("div");
+    sec1.className = "prog-sec";
+    if (!Object.keys(cats).length) {
+      sec1.innerHTML = '<div class="prog-sec-title">📚 分类掌握度</div><div class="prog-empty">还没有单词，先去添加吧～</div>';
+    } else {
+      let rows = '<div class="prog-sec-title">📚 分类掌握度</div><div class="prog-bars">';
+      Object.keys(cats).sort().forEach((c) => {
+        const { total, mastered } = cats[c];
+        const pct = total ? Math.round((mastered / total) * 100) : 0;
+        rows +=
+          '<div class="prog-bar-row"><span class="prog-cat">' + escapeHtml(c) + "</span>" +
+          '<span class="prog-track"><span class="prog-fill" style="width:' + pct + '%"></span></span>' +
+          '<span class="prog-num">' + mastered + "/" + total + "</span></div>";
+      });
+      rows += "</div>";
+      sec1.innerHTML = rows;
+    }
+    body.appendChild(sec1);
+
+    // 2) 打卡（最近 7 天）
+    const streak = state.stats.streak || 0;
+    const lastActive = state.stats.lastActive || "";
+    const today = todayLocal();
+    const litDays = new Set();
+    if (lastActive) {
+      const base = new Date(today + "T00:00:00");
+      const last = new Date(lastActive + "T00:00:00");
+      const gap = Math.round((base - last) / DAY);
+      if (gap >= 0) {
+        for (let i = 0; i < Math.min(streak, 7); i++) {
+          const d = new Date(base);
+          d.setDate(base.getDate() - i);
+          litDays.add(
+            d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0")
+          );
+        }
+      }
+    }
+    let dots = "";
+    for (let i = 6; i >= 0; i--) {
+      const d = new Date(today + "T00:00:00");
+      d.setDate(d.getDate() - i);
+      const key = d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+      dots += '<span class="prog-dot ' + (litDays.has(key) ? "on" : "") + '" title="' + key + '"></span>';
+    }
+    const sec2 = document.createElement("div");
+    sec2.className = "prog-sec";
+    sec2.innerHTML =
+      '<div class="prog-sec-title">🔥 连续打卡 ' + streak + " 天（最近 7 天）</div>" +
+      '<div class="prog-dots">' + dots + "</div>";
+    body.appendChild(sec2);
+
+    // 3) 最近考试
+    const hist = (state.examHistory || []).slice().reverse().slice(0, 5);
+    let html3 = '<div class="prog-sec-title">📝 最近考试</div>';
+    if (!hist.length) html3 += '<div class="prog-empty">还没有考过试哦</div>';
+    else {
+      html3 += '<div class="prog-exams">';
+      hist.forEach((h) => {
+        const dt = new Date(h.at);
+        const dstr = dt.getMonth() + 1 + "/" + dt.getDate();
+        const pct = h.total ? Math.round((h.score / h.total) * 100) : 0;
+        html3 +=
+          '<div class="prog-exam-row"><span>' + dstr + "</span><span>" + h.score + "/" + h.total +
+          '</span><span class="prog-exam-pct">' + pct + "%</span></div>";
+      });
+      html3 += "</div>";
+    }
+    const sec3 = document.createElement("div");
+    sec3.innerHTML = html3;
+    sec3.className = "prog-sec";
+    body.appendChild(sec3);
   }
 
   /* ---------------- 渲染：分类下拉 ---------------- */
@@ -692,6 +887,7 @@
   function renderAll() {
     renderHUD();
     renderStats();
+    renderProgress();
     refreshCategories();
     renderList();
     checkAchievements();
@@ -766,13 +962,13 @@
     $("#btn-export").addEventListener("click", () => {
       if (!state.words.length) return toast("单词本是空的，没什么可导出", "err");
       const blob = new Blob(
-        [JSON.stringify({ words: state.words, mistakes: state.mistakes }, null, 2)],
+        [JSON.stringify({ words: state.words, mistakes: state.mistakes, examHistory: state.examHistory || [] }, null, 2)],
         { type: "application/json" }
       );
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `单词小乐园_${todayStr()}.json`;
+      a.download = `单词小乐园_${todayLocal()}.json`;
       a.click();
       URL.revokeObjectURL(url);
       toast("已导出单词本与错题本 ⬇️", "ok");
@@ -792,22 +988,28 @@
             if (data && Array.isArray(data.words)) wordsToAdd = data.words;
             else throw new Error("格式不对");
             if (Array.isArray(data.mistakes)) {
+              const seenM = new Set(state.mistakes.map((m) => m.id));
               data.mistakes.forEach((m) => {
-                if (m && (m.en || m.zh)) {
-                  state.mistakes.push(
-                    Object.assign({ id: uid(), resolved: false, at: Date.now() }, m)
-                  );
+                if (m && (m.en || m.zh) && m.id && !seenM.has(m.id)) {
+                  state.mistakes.push(Object.assign({ id: uid(), resolved: false, at: Date.now() }, m));
+                  seenM.add(m.id);
                 }
               });
             }
           }
-          let added = 0;
-          wordsToAdd.forEach((item) => {
-            if (item && item.en && item.zh && addWord(item, true)) added++;
+          // 去重 + 校验：按英文（忽略大小写）跳过重复与无效条目
+          const seen = new Set(state.words.map((w) => w.en.toLowerCase()));
+          let added = 0, skipped = 0;
+          (wordsToAdd || []).forEach((item) => {
+            if (!item || !item.en || !item.zh) { skipped++; return; }
+            const key = String(item.en).trim().toLowerCase();
+            if (seen.has(key)) { skipped++; return; }
+            seen.add(key);
+            if (addWord(item, true)) added++;
           });
           save();
           renderAll();
-          toast(`导入完成，新增 ${added} 个单词 ⬆️`, "ok");
+          toast(`导入完成：新增 ${added} 个，跳过 ${skipped} 个重复/无效 ⬆️`, "ok");
         } catch (err) {
           toast("导入失败：文件格式不正确", "err");
         }
@@ -1019,6 +1221,18 @@
       }, 120);
     }
   }
+  // 学习模式自评：调用 SM-2 安排间隔复习
+  function gradeLearn(known) {
+    if (!learnList.length) return;
+    const w = learnList[learnIdx];
+    if (!w) return;
+    scheduleReview(w, known);
+    save();
+    if (known) addStars(1);
+    toast(known ? "记住啦，已安排下次复习 ✅" : "已加入待巩固，稍后回炉 🔁", known ? "ok" : "");
+    learnIdx = (learnIdx + 1) % learnList.length;
+    renderLearnCard();
+  }
   function bindLearn() {
     $("#learn-prev").addEventListener("click", () => {
       if (!learnList.length) return;
@@ -1040,6 +1254,8 @@
     $("#learn-slow").addEventListener("click", () => {
       if (learnList[learnIdx]) speak(learnList[learnIdx].en, 0.5);
     });
+    $("#learn-known").addEventListener("click", () => gradeLearn(true));
+    $("#learn-unknown").addEventListener("click", () => gradeLearn(false));
     const autoSpk = $("#learn-autospeak");
     if (autoSpk) {
       autoSpk.checked = !!state.settings.autoSpeakLearn;
@@ -1178,16 +1394,21 @@
     $("#review-controls").hidden = true;
     $("#review-progress").style.width = "0%";
   }
+  // 用指定单词列表进入复习（「去巩固」单条 / 全部巩固共用）
+  function startReview(list) {
+    reviewList = (list || []).slice();
+    if (!reviewList.length) return toast("这个范围里还没有单词哦", "err");
+    reviewIdx = 0;
+    $("#review-setup").hidden = true;
+    $("#review-area").hidden = false;
+    $("#review-controls").hidden = false;
+    renderReview();
+  }
   function bindReview() {
     $("#review-start").addEventListener("click", () => {
       const range = $("#review-range").value;
-      reviewList = range === "due" ? pool("due") : shuffle(pool(range));
-      if (!reviewList.length) return toast("这个范围里还没有单词哦", "err");
-      reviewIdx = 0;
-      $("#review-setup").hidden = true;
-      $("#review-area").hidden = false;
-      $("#review-controls").hidden = false;
-      renderReview();
+      const list = range === "due" ? pool("due") : shuffle(pool(range));
+      startReview(list);
     });
     $("#review-show").addEventListener("click", showReviewAnswer);
     $("#review-speak").addEventListener("click", () => {
@@ -1274,13 +1495,23 @@
   let examQs = [],
     examIdx = 0,
     examScore = 0,
-    examLog = [];
+    examLog = [],
+    examStartTs = 0,
+    examWrongWords = [];
   function resetExam() {
     $("#exam-setup").hidden = false;
     $("#exam-area").hidden = true;
     $("#exam-result").hidden = true;
   }
   function bindExam() {
+    const autoSpk = $("#exam-autospeak");
+    if (autoSpk) {
+      autoSpk.checked = state.settings.examAutoSpeak !== false;
+      autoSpk.addEventListener("change", () => {
+        state.settings.examAutoSpeak = autoSpk.checked;
+        save();
+      });
+    }
     $("#exam-start").addEventListener("click", () => {
       const num = parseInt($("#exam-num").value, 10);
       const type = $("#exam-type").value;
@@ -1288,15 +1519,34 @@
       const src = pool(range);
       if (src.length < 4) return toast("至少要有 4 个单词才能考试哦", "err");
       const chosen = shuffle(src).slice(0, Math.min(num, src.length));
-      examQs = chosen.map((w) => buildQuestion(w, type, src));
-      examIdx = 0;
-      examScore = 0;
-      examLog = [];
-      $("#exam-setup").hidden = true;
-      $("#exam-result").hidden = true;
-      $("#exam-area").hidden = false;
-      renderExam();
+      startExamWith(chosen, type, src);
     });
+    // 键盘 1-4 快捷作答
+    document.addEventListener("keydown", (e) => {
+      if (currentView !== "exam" || $("#exam-area").hidden) return;
+      const n = parseInt(e.key, 10);
+      if (n >= 1 && n <= 4) {
+        const opts = $$("#exam-area .exam-option");
+        const b = opts[n - 1];
+        if (b && !b.disabled) b.click();
+      }
+    });
+  }
+  // 用指定单词列表开考（考试 / 重考错题共用）
+  function startExamWith(words, type, srcAll) {
+    const t = type || $("#exam-type").value;
+    const src = srcAll || state.words.slice();
+    if (!words || words.length < 1) return toast("没有可考的单词", "err");
+    examQs = words.map((w) => buildQuestion(w, t, src));
+    examIdx = 0;
+    examScore = 0;
+    examLog = [];
+    examWrongWords = [];
+    examStartTs = Date.now();
+    $("#exam-setup").hidden = true;
+    $("#exam-result").hidden = true;
+    $("#exam-area").hidden = false;
+    renderExam();
   }
   function buildQuestion(w, type, src) {
     const ask = type === "en2zh" ? w.en : w.zh;
@@ -1314,9 +1564,13 @@
     if (examIdx >= examQs.length) return finishExam();
     const q = examQs[examIdx];
     area.innerHTML = "";
+    // 清除上一题遗留的焦点 / 高亮（避免「上一题选了A，下一题A自动高亮」）
+    if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+    const sec = Math.floor((Date.now() - examStartTs) / 1000);
+    const dur = (sec >= 60 ? Math.floor(sec / 60) + "分" : "") + (sec % 60) + "秒";
     const prog = document.createElement("div");
     prog.className = "exam-progress";
-    prog.textContent = `第 ${examIdx + 1} / ${examQs.length} 题　得分 ${examScore}`;
+    prog.textContent = `第 ${examIdx + 1} / ${examQs.length} 题　得分 ${examScore}　⏱ ${dur}`;
     const card = document.createElement("div");
     card.className = "exam-q-card";
     const title = document.createElement("div");
@@ -1331,16 +1585,22 @@
     }
     const optsWrap = document.createElement("div");
     optsWrap.className = "exam-options";
-    q.opts.forEach((opt) => {
+    q.opts.forEach((opt, i) => {
       const b = document.createElement("button");
       b.className = "exam-option";
-      b.textContent = opt;
+      b.textContent = `${i + 1}. ${opt}`;
+      b.dataset.opt = opt;
+      b.setAttribute("aria-label", `选项 ${i + 1}：${opt}`);
       b.addEventListener("click", () => answerExam(b, opt, q, optsWrap));
       optsWrap.appendChild(b);
     });
     card.appendChild(optsWrap);
     area.appendChild(prog);
     area.appendChild(card);
+    // 自动发音：看英文选中文时，读出英文单词
+    if (q.type === "en2zh" && state.settings.examAutoSpeak !== false) {
+      setTimeout(() => speak(q.w.en), 350);
+    }
   }
   function answerExam(btn, opt, q, wrap) {
     Array.from(wrap.children).forEach((b) => (b.disabled = true));
@@ -1352,14 +1612,16 @@
     } else {
       btn.classList.add("wrong");
       q.w.wrong = (q.w.wrong || 0) + 1;
+      examWrongWords.push(q.w);
       recordMistake({ wordId: q.w.id, mode: "exam", prompt: q.ask, answer: opt, correct: q.correct });
       Array.from(wrap.children).forEach((b) => {
-        if (b.textContent === q.correct) b.classList.add("correct");
+        if (b.dataset.opt === q.correct) b.classList.add("correct");
       });
     }
     q.w.last = Date.now();
     save();
     examLog.push({ ask: q.ask, correct: q.correct, chosen: opt, ok });
+    btn.blur();
     setTimeout(() => {
       examIdx++;
       renderExam();
@@ -1407,9 +1669,23 @@
       const b = mkBtn("btn btn-primary", `📕 查看错题本（${wrongCount} 道）`, () => switchView("mistakes"));
       b.style.marginTop = "10px";
       toMb.appendChild(b);
+      // 错题自动回炉：用这批错题直接再考一次
+      const uniq = Array.from(new Set(examWrongWords.map((w) => w.id))).map((id) => examWrongWords.find((w) => w.id === id));
+      if (uniq.length) {
+        const rb = mkBtn("btn btn-ghost", `🔄 重考错题（${uniq.length} 个）`, () => {
+          $("#exam-result").hidden = true;
+          startExamWith(uniq, $("#exam-type").value);
+        });
+        rb.style.marginTop = "10px";
+        toMb.appendChild(rb);
+      }
     }
 
-    const stars = Math.max(1, Math.round(examScore / 2));
+    const stars = Math.round(examScore / 2); // 全错得 0 星
+    // 记录考试历史（供进度趋势查看）
+    state.examHistory = state.examHistory || [];
+    state.examHistory.push({ at: Date.now(), score: examScore, total: total });
+    if (state.examHistory.length > 50) state.examHistory = state.examHistory.slice(-50);
     addStars(stars);
     toast(`考试结束，得 ${examScore} 分 +${stars}⭐`, "ok");
     renderStats();
@@ -1427,7 +1703,7 @@
   function bindGame() {
     $("#game-start").addEventListener("click", () => {
       const n = parseInt($("#game-num").value, 10);
-      const pairs = n / 2;
+      const pairs = Math.floor(n / 2);
       const src = shuffle(state.words.slice());
       if (src.length < pairs) return toast(`至少要有 ${pairs} 个单词才能玩哦`, "err");
       const chosen = src.slice(0, pairs);
@@ -1464,10 +1740,15 @@
       return;
     }
     if (gameSel.el === el) return;
-    // 需一英一中且同一 pid
-    const a = gameSel.c,
-      b = c;
-    const match = a.pid === b.pid && a.type !== b.type;
+    const a = gameSel.c, b = c;
+    if (a.type === b.type) {
+      // 两张同类（都英文或都中文）：不构成配对，改选当前这张，不记错题
+      gameSel.el.classList.remove("selected");
+      gameSel = { el, c };
+      el.classList.add("selected");
+      return;
+    }
+    const match = a.pid === b.pid;
     if (match) {
       gameSel.el.classList.remove("selected");
       gameSel.el.classList.add("matched");
@@ -1479,12 +1760,11 @@
       const first = gameSel.el;
       el.classList.add("selected", "shake");
       first.classList.add("shake");
-      const f = gameSel;
-      gameSel = null;
       // 记录配对连错：英文词 A 被错配成中文 B
       const enCell = a.type === "en" ? a : b;
       const zhCell = a.type === "en" ? b : a;
       recordMistake({ wordId: enCell.word.id, mode: "game", prompt: enCell.text, answer: zhCell.text, correct: enCell.word.zh });
+      gameSel = null;
       setTimeout(() => {
         first.classList.remove("selected", "shake");
         el.classList.remove("selected", "shake");
@@ -1622,12 +1902,21 @@
     });
   }
 
-  // 去巩固：复用复习模式「仅错词」筛选，错题中的词必定在列表中
+  // 去巩固：精准复习——有 id 时只练该单词，否则练习全部错词
   function practiceWord(id) {
-    $("#review-range").value = "wrong";
+    let list;
+    if (id) {
+      const w = state.words.find((x) => x.id === id);
+      if (!w) return toast("该单词已被删除", "");
+      list = [w];
+      toast("已为你打开单条巩固 🔁", "");
+    } else {
+      list = pool("wrong");
+      if (!list.length) return toast("暂时没有需要巩固的错题哦", "");
+      toast("已为你打开复习（仅错词）🔄", "");
+    }
     switchView("review");
-    $("#review-start").click();
-    toast("已为你打开复习（仅错词）🔄", "");
+    startReview(list);
   }
 
   function bindMistakes() {
