@@ -667,7 +667,13 @@
     const total = state.words.length;
     const mastered = state.words.filter(isMastered).length;
     const wrong = state.words.filter((w) => w.wrong > 0).length;
-    const pending = state.mistakes.filter((m) => !m.resolved).length;
+    // 待攻克 = 尚有未攻克错题的「单词」数（同一单词多条错题只算 1 个），
+    // 而不是错题记录条数，保证 待攻克 ≤ 错词 ≤ 总词数
+    const pendingSet = new Set();
+    state.mistakes.forEach((m) => {
+      if (!m.resolved) pendingSet.add(m.wordId || m.en || m.prompt || m.id);
+    });
+    const pending = pendingSet.size;
     const tiles = [
       { num: total, lbl: "总词数" },
       { num: mastered, lbl: "已掌握" },
