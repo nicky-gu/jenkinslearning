@@ -448,23 +448,44 @@
   function pickVoice() {
     const want = state.settings.accent === "uk" ? "en-GB" : "en-US";
     if (!voices.length) refreshVoices();
-    let v = voices.find((x) => x.lang === want);
-    if (!v) v = voices.find((x) => x.lang && x.lang.startsWith("en"));
-    return v || null;
+    const isEn = (x) => x.lang && x.lang.toLowerCase().startsWith("en");
+    // 优先级：本地+精确匹配 > 本地英文 > 网络+精确匹配 > 任意英文
+    // （部分网络环境下桌面 Chrome 连不上 Google 网络语音，本地语音才可靠）
+    return (
+      voices.find((x) => x.localService && x.lang === want) ||
+      voices.find((x) => x.localService && isEn(x)) ||
+      voices.find((x) => x.lang === want) ||
+      voices.find(isEn) ||
+      null
+    );
   }
+  let voiceHintShown = false; // 缺本地英文语音的提示只弹一次
   function speak(text, rate) {
     if (!synth) {
       toast("当前浏览器不支持语音发音", "err");
       return;
     }
     try {
-      synth.cancel();
-      const u = new SpeechSynthesisUtterance(text);
       const v = pickVoice();
-      if (v) u.voice = v;
-      u.lang = state.settings.accent === "uk" ? "en-GB" : "en-US";
-      u.rate = rate || 0.95;
-      synth.speak(u);
+      // 没有本地英文语音时，网络语音（Google TTS）可能静默失败，给出明确指引
+      if (!voiceHintShown && (!v || !v.localService)) {
+        voiceHintShown = true;
+        toast("未检测到本地英文语音，若无声请到系统设置→语音 添加 English (United States)", "err");
+      }
+      const doSpeak = () => {
+        const u = new SpeechSynthesisUtterance(text);
+        if (v) u.voice = v;
+        u.lang = state.settings.accent === "uk" ? "en-GB" : "en-US";
+        u.rate = rate || 0.95;
+        synth.speak(u);
+      };
+      // 桌面 Chrome 已知问题：cancel() 后立即 speak() 偶尔被吞，需稍作延迟
+      if (synth.speaking || synth.pending) {
+        synth.cancel();
+        setTimeout(doSpeak, 60);
+      } else {
+        doSpeak();
+      }
     } catch (e) {
       toast("发音失败", "err");
     }
